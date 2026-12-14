@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>MeetSync · 本地控制台</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap row">
+<h1><span>Ｍ</span> MeetSync</h1>
+<div class="pill"><b id="qq">QQ 项目群</b><a id="webui" target="_blank" rel="noopener">WebUI ↗</a></div>
+<div class="pill"><b id="yuque">语雀小记</b><button id="login">扫码登录</button></div>
+<div class="pill" id="branch">Git 检查中</div>
+</div></header>
+<main class="wrap">
+<div class="actions">
+<button id="sync">① 一键同步原始数据</button>
+<button id="ai">② AI 整理纪要与 TODO</button>
+<button id="review">③ 审阅 Diff / Commit &amp; Push</button>
+</div>
+<section role="status"><strong id="activity">正在读取本地仓库…</strong><div id="summary"></div><div id="warning"></div></section>
+<nav><button>TODO 看板</button><button>会议纪要</button><button>语雀小记镜像</button><button>交互 HTML 报告</button><button>Git Diff &amp; 安全审计</button></nav>
+<div id="view"></div>
+<section id="git" hidden>
+<div class="row"><h2>安全审计</h2><button id="refresh">刷新差异</button></div>
+<div id="audit"></div>
+<div class="row"><input id="message" placeholder="填写本次提交信息" aria-label="提交信息"><button id="commit">仅 Commit</button><button id="push">Commit &amp; Push</button></div>
+<h2>Git 状态与差异</h2><pre id="diff"></pre>
+</section>
+</main>
+<dialog><div class="row"><h2 id="title"></h2><button id="close">关闭 ×</button></div><div id="links" class="row"></div><article></article></dialog>
+</body></html>
