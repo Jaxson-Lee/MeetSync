@@ -75,26 +75,49 @@ export async function syncQQRawData(config: AppConfig, db: MeetSyncDb,
   const { qqTargetGroupName: name, qqTargetGroupId, rawQqDir } = config;
   const groupId = await client.resolveTargetGroupId(name, qqTargetGroupId);
   const previous = db.getSyncState("qq_target_group_id");
-  if (previous && previous !== groupId) db.setSyncState("qq_last_synced_ts", "0");
+  const cursorKey = "qq_backfill_cursor_seq";
+  if (previous && previous !== groupId) {
+    db.setSyncState("qq_last_synced_ts", "0");
+    db.setSyncState(cursorKey, "");
+  }
   db.setSyncState("qq_target_group_id", groupId);
   const watermark = Number(db.getSyncState("qq_last_synced_ts") ?? 0);
   let backfilledCount = 0;
-  let cursor: string | number | undefined;
+  let cursor: string | number | undefined = db.getSyncState(cursorKey) || undefined;
+  // Live collection may have newer messages beyond a second offline gap.
+  const newestKey = "qq_backfill_newest_ts";
+  let newest = cursor ? Number(db.getSyncState(newestKey) ?? watermark) : watermark;
+  let backfillComplete = false;
   for (let page = 0; page < 10; page++) {
     const history = await client.getGroupMsgHistory(groupId, cursor, 100);
     const sorted = history.filter(m => m.group_id == null || String(m.group_id) === groupId)
       .sort((a, b) => a.time - b.time || Number(a.message_seq ?? 0) - Number(b.message_seq ?? 0));
-    if (!sorted.length) break;
+    if (!sorted.length) {
+      backfillComplete = history.length === 0;
+      break;
+    }
     // Include the watermark second because multiple messages may share it.
+    newest = Math.max(newest, sorted.at(-1)!.time);
     const records = sorted.filter(m => m.time >= watermark)
       .map(m => toQQRecord(m, groupId)).filter(m => m !== undefined);
     backfilledCount += db.upsertQQMessages(records);
     const oldest = sorted[0];
     const next = oldest.message_seq ?? oldest.message_id;
-    if (oldest.time < watermark || next == null || String(next) === String(cursor)) break;
+    if (oldest.time < watermark) {
+      backfillComplete = true;
+      break;
+    }
+    if (next == null || String(next) === String(cursor)) break;
     cursor = next;
   }
 
+  // Earlier pages can renumber sessions. Publish snapshots only once the gap is closed.
+  if (!backfillComplete) {
+    db.setSyncState(newestKey, String(newest));
+    db.setSyncState(cursorKey, String(cursor ?? ""));
+    return { online: true, groupId, backfilledCount, newSessions: [],
+      warning: "较早的 QQ 离线消息尚未补拉完成，请再次点击同步以继续补拉。" };
+  }
   const messages = db.getQQMessages({ groupId });
   const sessions = splitMessagesIntoSessions(messages, groupId, name, config.qqSessionGapMinutes);
   const newSessions: string[] = [];
@@ -115,6 +138,7 @@ export async function syncQQRawData(config: AppConfig, db: MeetSyncDb,
     writeFileSync(path, JSON.stringify(session, null, 2) + "\n");
     newSessions.push(session.sessionId);
   }
-  db.setSyncState("qq_last_synced_ts", String(Math.max(watermark, messages.at(-1)?.timestamp ?? 0)));
+  db.setSyncState("qq_last_synced_ts", String(Math.max(watermark, newest)));
+  db.setSyncState(cursorKey, "");
   return { online: true, groupId, backfilledCount, newSessions };
 }

@@ -8,11 +8,11 @@ import type { BrowserContext } from "playwright";
 import TurndownService from "turndown";
 import type { MeetSyncDb } from "../../core/db.js";
 import {
-  readMarkdownFile, sanitizeFilename, toPosixPath, toRelativePosixPath, writeMarkdownFile,
+  mergeRelatedTodos, readMarkdownFile, sanitizeFilename, toPosixPath, toRelativePosixPath, writeMarkdownFile,
 } from "../../core/markdown.js";
 import type { AppConfig, HtmlArtifactMeta, SyncRawResult } from "../../core/types.js";
 import { checkYuqueLoginStatus, launchYuqueContext } from "./browser.js";
-import { archiveHtmlPage, isArchivableHtmlUrl } from "./html-archiver.js";
+import { archiveHtmlPage, isArchivableHtmlUrl, publicSourceUrl } from "./html-archiver.js";
 import { boardSelector, fetchYuqueNotes, renderBoard, type YuqueNote } from "./source.js";
 
 // The CommonJS plugin ships without TypeScript declarations.
@@ -94,6 +94,15 @@ export function convertYuqueHtmlToMarkdown(html: string, context: MarkdownContex
     if (path) $(board).replaceWith($("<img>").attr({ src: local(path), alt: "白板 " + (i + 1) }));
   });
   $("script,style,noscript").remove();
+  $("a[href],img[src]").each((_, element) => {
+    const attr = element.tagName === "img" ? "src" : "href";
+    const raw = $(element).attr(attr)!;
+    if (/^https?:\/\//i.test(raw)) {
+      const clean = publicSourceUrl(raw);
+      if (attr === "href" && $(element).text() === raw) $(element).text(clean);
+      $(element).attr(attr, clean);
+    }
+  });
   const converter = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
   converter.use(gfm);
   const sections = [converter.turndown($("body").html() ?? "")];
@@ -102,7 +111,7 @@ export function convertYuqueHtmlToMarkdown(html: string, context: MarkdownContex
     for (const artifact of context.htmlArtifacts) {
       const dir = toPosixPath(context.artifactsDir ?? "../../artifacts/html") + "/" + artifact.slug;
       const title = artifact.title.replace(/[\r\n]+/g, " ").replace(/[[\]\\]/g, "\\$&");
-      const online = (artifact.publicUrl || artifact.sourceUrl).replaceAll("(", "%28").replaceAll(")", "%29");
+      const online = publicSourceUrl(artifact.publicUrl || artifact.sourceUrl).replaceAll("(", "%28").replaceAll(")", "%29");
       sections.push("### " + title, "![" + title + " 预览](" + dir + "/preview.png)",
         "[在线查看](" + online + ") · [离线打开](" + dir + "/index.html)");
       if (artifact.hasDynamicApiWarning) sections.push("> 报告可能依赖在线接口，离线时部分功能可能不可用。");
@@ -125,7 +134,7 @@ export interface YuqueSyncDeps {
 }
 
 async function download(context: BrowserContext, url: string): Promise<Asset> {
-  const response = await context.request.get(url);
+  const response = await context.request.get(url, { maxRedirects: 0 });
   try {
     const mime = response.headers()["content-type"]?.split(";")[0].toLowerCase();
     if (!response.ok() || !mime?.startsWith("image/")) throw new Error("下载笔记图片失败");
@@ -153,7 +162,7 @@ export async function syncYuqueNotes(
     const notes = deps.fetchNotes ? await deps.fetchNotes(config) : await fetchYuqueNotes(config, await context());
     for (const note of notes) {
       const { noteId, title, html, tags = [], createdAt = "", updatedAt = "" } = note;
-      const sourceUrl = note.sourceUrl || config.yuqueNotesUrl;
+      const sourceUrl = publicSourceUrl(note.sourceUrl || config.yuqueNotesUrl);
       const key = sanitizeFilename(noteId);
       if (!noteId || key !== noteId) throw new Error("无效的语雀笔记 ID");
       const localDir = join(config.notesDir, key);
@@ -167,7 +176,7 @@ export async function syncYuqueNotes(
         continue;
       }
       const todos = existsSync(markdownPath) ? readMarkdownFile(markdownPath).frontmatter.relatedTodos : undefined;
-      const relatedTodos = Array.isArray(todos) ? todos.map(String) : previous?.relatedTodos ?? [];
+      const initialTodos = mergeRelatedTodos(previous?.relatedTodos ?? [], todos);
       const extracted = extractLinksAndAssets(html, sourceUrl);
       await mkdir(config.rawYuqueDir, { recursive: true });
       await mkdir(join(localDir, "assets"), { recursive: true });
@@ -182,6 +191,9 @@ export async function syncYuqueNotes(
       }
       const images = new Map<string, string>();
       for (const url of extracted.images) {
+        const image = new URL(url);
+        if (image.protocol !== "https:" || image.username || image.password ||
+            !/^(?:yuque\.com|.+\.(?:yuque|nlark|alicdn)\.com)$/.test(image.hostname)) continue;
         const asset = deps.downloadImage ? await deps.downloadImage(url) : await download(await context(), url);
         images.set(url, await save("image-" + (images.size + 1), asset));
       }
@@ -205,9 +217,12 @@ export async function syncYuqueNotes(
         images, whiteboards, htmlArtifacts, sourceUrl,
         artifactsDir: toRelativePosixPath(localDir, config.htmlArtifactsDir),
       });
+      const latest = existsSync(markdownPath) ? readMarkdownFile(markdownPath).frontmatter : {};
+      const relatedTodos = mergeRelatedTodos(initialTodos, latest.relatedTodos);
       const frontmatter = {
+        ...latest,
         noteId, title, tags, createdAt, updatedAt, sourceUrl, contentHash, relatedTodos,
-        assets: [...images.values()], whiteboards, htmlLinks: htmlArtifacts.map(meta => meta.sourceUrl),
+        assets: [...images.values()], whiteboards, htmlLinks: htmlArtifacts.map(meta => publicSourceUrl(meta.sourceUrl)),
       };
       writeMarkdownFile(markdownPath, frontmatter, body);
       db.upsertYuqueNote({ ...frontmatter, localDir, markdownPath });

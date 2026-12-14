@@ -128,6 +128,15 @@ it("persists state, note and artifact replacements across reopening", () => {
   }
 });
 
+it.each(["js", "javascript"])("keeps %s fences inert even with empty metadata", language => {
+  const path = join(config.notesDir, "plain.md");
+  const body = "---" + language + "\n(() => { throw Error('executed') })()\n---\nverbatim";
+  for (const frontmatter of [{}, { title: "test" }]) {
+    writeMarkdownFile(path, frontmatter, body);
+    expect(readMarkdownFile(path)).toEqual({ frontmatter, body });
+  }
+});
+
 it("round trips YAML and normalizes file and directory links", () => {
   const path = join(config.notesDir, "测试", "index.md");
   const frontmatter = { title: "会议: 测试", owners: ["甲", "乙"] };

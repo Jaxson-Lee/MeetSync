@@ -13,7 +13,7 @@ import {
 
 const hosts = ["*.github.io", "*.vercel.app", "localhost", "127.0.0.1", "*.yuque.com"];
 const report = "https://demo.github.io/view?q=1";
-const image = "https://cdn.example.org/a.jpg";
+const image = "https://cdn.nlark.com/a.jpg";
 const html = '<h1>笔记</h1><p><del>旧版</del></p><img alt="照片" src="' + image + '">' +
   '<div data-card-key="whiteboard"><svg viewBox="0 0 2 2"><path d="M0 0"/></svg></div>' +
   '<div class="diagram"><canvas></canvas></div>' +
@@ -41,6 +41,52 @@ function fixture() {
 }
 
 describe("报告归档", () => {
+  it("默认拒绝本地地址，通配符不能授权 IP，跳转后重新检查", async () => {
+    const { config } = fixture();
+    for (const url of ["http://localhost", "http://127.1", "https://[::1]", "http://192.168.1.1"]) {
+      expect(isArchivableHtmlUrl(url, [...config.htmlArchiveAllowlist, "*.1"])).toBe(false);
+    }
+    expect(isArchivableHtmlUrl("http://192.168.1.1", ["192.168.1.1"])).toBe(true);
+    const page = {
+      goto: async () => ({ ok: () => true, url: () => "http://127.0.0.1/" }),
+      url: () => "https://third.invalid/", waitForLoadState: async () => {}, screenshot: vi.fn(),
+    };
+    const browser = { newPage: async () => page, close: vi.fn() };
+    vi.spyOn(chromium, "launch").mockResolvedValue(browser as unknown as Browser);
+    await expect(archiveHtmlPage(report, "1", config)).rejects.toThrow("重定向");
+    page.goto = async () => ({ ok: () => true, url: () => report });
+    await expect(archiveHtmlPage(report, "1", config)).rejects.toThrow("跳转");
+    expect(page.screenshot).not.toHaveBeenCalled();
+    expect(browser.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("元数据和 Markdown 清除敏感查询字段，下载期间合并手改关联", async () => {
+    const { config, db } = fixture();
+    const file = join(config.notesDir, "n/index.md");
+    writeMarkdownFile(file, { relatedTodos: ["old"] }, "");
+    const query = ["Token", "access_token", "key", "secret", "auth", "signature", "cookie", "token"]
+      .map(k => "&" + k + "=private-value").join("");
+    const urls = [image, "https://yuque.com/a", "https://img.yuque.com/a", "https://i.alicdn.com/a",
+      "https://yuque.com.evil.org/a", "http://127.0.0.1/a", "https://evil.org/a", "https://yuque.com@evil.org/a"];
+    const downloadImage = vi.fn(async (_url: string) => {
+      writeMarkdownFile(file, { relatedTodos: ["new"], reviewer: "李" }, "");
+      return { data: Buffer.from("img"), extension: "png" };
+    });
+    await syncYuqueNotes(config, db, {
+      checkLogin: async () => ({ loggedIn: true }),
+      fetchNotes: async () => [{ noteId: "n", title: "note", sourceUrl: "https://yuque.com/n?q=1" + query,
+        html: urls.map(src => '<img src="' + src + '">').join("") + '<a href="' + report + query + '">报告</a>' }],
+      downloadImage, archiveHtmlPage: (url, id, app) => archiveHtmlPage(url, id, app, { capture }),
+    });
+    expect(downloadImage.mock.calls.flat()).toEqual(urls.slice(0, 4));
+    expect(readMarkdownFile(file).frontmatter).toMatchObject({
+      relatedTodos: ["old", "new"], reviewer: "李", sourceUrl: "https://yuque.com/n?q=1", htmlLinks: [report],
+    });
+    expect(db.getYuqueNote("n")?.relatedTodos).toEqual(["old", "new"]);
+    expect(loadHtmlArtifacts(config)[0].sourceUrl).toBe(report);
+    expect(readFileSync(file, "utf8")).not.toContain("private-value");
+  });
+
   it.each([report, "https://a.b.vercel.app/", "http://localhost:8000/test.html", "http://127.0.0.1:3000"])(
     "允许 %s", url => expect(isArchivableHtmlUrl(url, hosts)).toBe(true),
   );
@@ -64,7 +110,8 @@ describe("报告归档", () => {
     const { config } = fixture();
     const fallback = "<html><style>body{color:red}</style><script>draw()</script></html>";
     const page = {
-      goto: async () => ({ ok: () => true }),
+      goto: async () => ({ ok: () => true, url: () => report }),
+      url: () => report,
       waitForLoadState: async () => {},
       screenshot: vi.fn(async () => Buffer.from("png")),
       content: async () => "<title>回退</title>",

@@ -58,7 +58,7 @@ it("处理超时并按群名解析项目群", async () => {
   expect((await syncQQRawData(config, db, client)).online).toBe(false);
   expect(await client.resolveTargetGroupId("项目群")).toBe("42");
   expect(http).toHaveBeenLastCalledWith(config.snowlumaHttpUrl + "/get_group_list",
-    expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer test" }) }));
+    expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer " + config.snowlumaToken }) }));
   expect(await client.resolveTargetGroupId("项目群", "55")).toBe("55");
   expect(http).toHaveBeenCalledTimes(2);
   expect(extractMessageText("", [{ type: "at", data: { qq: "all" } }, { type: "image" }]))
@@ -95,9 +95,30 @@ it("按本地日期和严格超过 120 分钟拆分，仅重置有新增消息�
 });
 
 it("历史补拉最多请求十页", async () => {
+  db.setSyncState("qq_last_synced_ts", String(base));
   const client = mockClient(...Array.from({ length: 12 }, (_, i) => [message(12 - i, 12 - i)]));
-  expect((await syncQQRawData(config, db, client)).backfilledCount).toBe(10);
+  expect(await syncQQRawData(config, db, client)).toMatchObject({
+    backfilledCount: 10, warning: expect.stringContaining("再次点击同步"), newSessions: [],
+  });
   expect(client.getGroupMsgHistory).toHaveBeenCalledTimes(10);
+  expect(db.getSyncState("qq_last_synced_ts")).toBe(String(base));
+  expect(db.getSyncState("qq_backfill_cursor_seq")).toBe("103");
+  db.upsertQQMessages([{ ...db.getQQMessages()[0], messageId: "live", timestamp: base + 900 }]);
+  const resumed = await syncQQRawData(config, db, client);
+  expect(client.getGroupMsgHistory).toHaveBeenNthCalledWith(11, "42", "103", 100);
+  expect(resumed.backfilledCount).toBe(2);
+  expect(db.getQQMessages()).toHaveLength(13);
+  expect(db.getQQMessages()[0].messageId).toBe("1");
+  expect(db.getSyncState("qq_last_synced_ts")).toBe(String(base + 720));
+  expect(db.getSyncState("qq_backfill_cursor_seq")).toBeFalsy();
+});
+
+it("游标停滞时保留水位和断点", async () => {
+  db.setSyncState("qq_last_synced_ts", String(base));
+  const result = await syncQQRawData(config, db, mockClient([message(2, 1)], [message(2, 1)]));
+  expect(result.warning).toContain("再次点击同步");
+  expect(db.getSyncState("qq_last_synced_ts")).toBe(String(base));
+  expect(db.getSyncState("qq_backfill_cursor_seq")).toBe("102");
 });
 
 it("迟到的缓冲消息不会重写已关闭会话", async () => {

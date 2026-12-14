@@ -4,7 +4,7 @@ import { load } from "cheerio";
 import { rebuildBoards } from "../core/board.js";
 import {
   loadHtmlArtifacts, loadMeetings, loadTodos, loadYuqueNotes, nextTodoId, readMarkdownFile,
-  sanitizeFilename, toRelativePosixPath, writeMarkdownFile,
+  mergeRelatedTodos, sanitizeFilename, toRelativePosixPath, writeMarkdownFile,
 } from "../core/markdown.js";
 import type { AiOrganizeResult, AppConfig, MeetingSessionRaw } from "../core/types.js";
 import { aiOrganizationPlanSchema, DeepSeekClient, type DeepSeekClientLike } from "./deepseek.js";
@@ -175,10 +175,25 @@ export async function organizeWithAI(config: AppConfig, options: {
     const { id, filePath, relatedTodos } = requireRef(meetings, m.sessionId);
     const section = (heading: string, items: string[]) =>
       "## " + heading + "\n\n" + (items.map(item => "- " + item).join("\n") || "暂无记录");
-    const body = ["# " + m.title, "## 会议摘要\n\n" + m.summary, section("讨论要点", m.discussions),
+    const summary = ["# " + m.title, "## 会议摘要\n\n" + m.summary, section("讨论要点", m.discussions),
       section("决策", m.decisions), section("风险", m.risks), section("行动项", m.actionItems),
       transcript(requireRef(sessions, id))].join("\n\n");
-    writeMarkdownFile(filePath, { id, sessionId: id, date: m.date, title: m.title, relatedTodos }, body);
+    const start = "<!-- AUTO:SUMMARY_START -->";
+    const end = "<!-- AUTO:SUMMARY_END -->";
+    const block = [start, summary.replaceAll("<!-- AUTO:SUMMARY_", "&lt;!-- AUTO:SUMMARY_"), end].join("\n");
+    const prior = existsSync(filePath) ? readMarkdownFile(filePath) : undefined;
+    const old = prior?.body ?? "";
+    const left = old.indexOf(start), right = old.indexOf(end);
+    // Unmarked legacy content may contain manual changes. Keep it intact.
+    let body = block + "\n\n" + (old || "## 人工补充\n");
+    if (left >= 0 || right >= 0) {
+      if (left < 0 || right < left || left !== old.lastIndexOf(start) || right !== old.lastIndexOf(end)) {
+        throw new Error("会议自动摘要标记异常：" + id);
+      }
+      body = old.slice(0, left) + block + old.slice(right + end.length);
+    }
+    writeMarkdownFile(filePath, { ...prior?.frontmatter, id, sessionId: id, date: m.date, title: m.title,
+      relatedTodos: mergeRelatedTodos(relatedTodos, prior?.frontmatter.relatedTodos) }, body);
     result.meetingsWritten.push(toRelativePosixPath(config.repoRoot, filePath));
   }
   for (const id of changed) {
@@ -193,7 +208,8 @@ export async function organizeWithAI(config: AppConfig, options: {
   for (const id of linked) {
     const { markdownPath, relatedTodos } = requireRef(notes, id);
     const { frontmatter, body } = readMarkdownFile(markdownPath);
-    writeMarkdownFile(markdownPath, { ...frontmatter, relatedTodos }, body);
+    writeMarkdownFile(markdownPath, { ...frontmatter,
+      relatedTodos: mergeRelatedTodos(relatedTodos, frontmatter.relatedTodos) }, body);
     result.notesLinked.push(id);
   }
   rebuildBoards(config);

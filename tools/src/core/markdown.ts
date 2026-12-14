@@ -27,7 +27,14 @@ export function readMarkdownFile(filePath: string) {
 
 export function writeMarkdownFile(filePath: string, frontmatter: Record<string, unknown>, body: string) {
   mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, matter.stringify(body, frontmatter));
+  const reject = () => { throw new Error("Unsupported frontmatter"); };
+  // stringify adds a newline even for empty content and omits empty YAML.
+  const header = matter.stringify("", frontmatter, { engines: { js: reject, javascript: reject } }).slice(0, -1);
+  writeFileSync(filePath, (header || "---\n{}\n---\n") + body);
+}
+
+export function mergeRelatedTodos(ids: string[], latest: unknown) {
+  return [...new Set([...ids, ...(Array.isArray(latest) ? latest.map(String) : [])])];
 }
 
 function files(dir: string, pattern: RegExp, child?: string): string[] {

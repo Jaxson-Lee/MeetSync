@@ -1,5 +1,6 @@
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -107,6 +108,71 @@ it("blocks unsafe commits before staging and defaults to local commit", async ()
   await post("git/commit", { message: "test" });
   expect(deps.gitGuard.commitAndPush).toHaveBeenCalledWith(config, "test", { push: false });
 });
+it("重写相对预览路径，只放行本地预览图和 HTTPS 外链", async () => {
+  const src = "../../artifacts/html/demo-1/preview.png";
+  writeFileSync(join(config.notesDir, "demo", "report.md"), "![图](" + src + ")");
+  const note = await (await get("file?path=notes/demo/report.md")).json();
+  const preview = "/repo/artifacts/html/demo-1/preview.png";
+  expect(note.html).toContain(preview);
+  const js = readFileSync(join(import.meta.dirname, "../web/app.js"), "utf8");
+  const render = (localName: string, raw: string) => {
+    const node = { localName, childNodes: [], getAttribute: () => raw };
+    return runInNewContext(js.slice(js.indexOf("function markdown("), js.indexOf("async function preview(")) +
+      'markdown("", "notes/demo/index.md")[0]', {
+      URL, location: { origin: base }, repo: (path: string) => "/repo/" + path,
+      el: () => ({ content: { childNodes: [node] } }),
+    });
+  };
+  expect(render("img", src).src).toBe(preview);
+  expect(render("img", preview).src).toBe(preview);
+  expect(render("img", preview.replace("preview.png", "index.html")).src).toBeUndefined();
+  expect(render("img", "https://example.org/a.png").src).toBeUndefined();
+  expect(render("a", "https://example.org/")).toMatchObject({
+    href: "https://example.org/", target: "_blank", rel: "noopener noreferrer",
+  });
+  for (const url of ["javascript:alert(1)", "data:text/html,x", "//evil.org", "http://evil.org", "https://a@evil.org"]) {
+    expect(render("a", url).href).toBeUndefined();
+  }
+});
+
+it("Windows 启动脚本由监听成功回调按实际端口打开浏览器", async () => {
+  const bat = readFileSync(join(import.meta.dirname, "../start.bat"), "utf8");
+  expect(bat).toContain('pushd "%~dp0"');
+  expect(bat).toContain("MEETSYNC_OPEN_BROWSER=1");
+  expect(bat).not.toMatch(/--dir|3456/);
+  const execFile = vi.fn();
+  let ready!: () => void;
+  const fake = { address: () => ({ port: 45678 }), on: vi.fn() };
+  const listen = vi.fn((_port, _host, callback) => { ready = callback; return fake; });
+  vi.stubEnv("MEETSYNC_OPEN_BROWSER", "1");
+  vi.doMock("node:child_process", () => ({ execFile }));
+  vi.doMock("../src/server/routes.js", () => ({ createApp: () => ({ listen }) }));
+  vi.doMock("../src/core/config.js", () => ({ loadConfig: () => config }));
+  vi.doMock("../src/core/db.js", () => ({ MeetSyncDb: class {} }));
+  vi.doMock("../src/sync/qq/index.js", () => ({
+    SnowLumaClient: class {}, QQRealtimeCollector: class { async start() {} }, syncQQRawData: vi.fn(),
+  }));
+  const onceSpy = vi.spyOn(process, "once");
+  try {
+    await import("../src/server/index.js");
+    expect(execFile).not.toHaveBeenCalled();
+    ready();
+    if (process.platform === "win32") expect(execFile).toHaveBeenCalledWith("cmd.exe",
+      ["/d", "/c", "start", '""', "http://127.0.0.1:45678"], expect.anything(), expect.any(Function));
+  } finally {
+    for (const [event, listener] of onceSpy.mock.calls) {
+      if (event === "SIGINT" || event === "SIGTERM") process.removeListener(event, listener);
+    }
+    onceSpy.mockRestore();
+    vi.unstubAllEnvs();
+    vi.doUnmock("node:child_process");
+    vi.doUnmock("../src/server/routes.js");
+    vi.doUnmock("../src/core/config.js");
+    vi.doUnmock("../src/core/db.js");
+    vi.doUnmock("../src/sync/qq/index.js");
+  }
+});
+
 it("serves the console", async () => {
   expect(await (await fetch(base)).text()).toContain("TODO 看板");
 });

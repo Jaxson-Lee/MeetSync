@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/core/config.js";
-import { loadTodos, loadYuqueNotes, writeMarkdownFile } from "../src/core/markdown.js";
+import { loadTodos, loadYuqueNotes, readMarkdownFile, writeMarkdownFile } from "../src/core/markdown.js";
 import type { AppConfig } from "../src/core/types.js";
 import {
   aiOrganizationPlanSchema, commitAndPush, DeepSeekClient, getDiffPreview, getGitStatus,
@@ -114,7 +114,7 @@ it("整理两场会议，保留原文、手写内容与历史关联", async () =
   const minutes = read("meetings/2026-03-01-实验_评审.md");
   expect(minutes).toContain("<details><summary>原始 QQ「项目群」发言记录（溯源）</summary>");
   expect(minutes).toMatch(/\d\d:\d\d:\d\d\] 小李：先试试  A\n```\n<\/details>/);
-  expect(minutes.trim().endsWith("</details>")).toBe(true);
+  expect(minutes).toMatch(/AUTO:SUMMARY_START.*<\/details>.*AUTO:SUMMARY_END.*## 人工补充/s);
   expect(JSON.parse(read("raw/qq/s1.json")).processed).toBe(true);
   expect((await organizeWithAI(config, { client })).warnings[0]).toContain("暂无");
   expect(organize).toHaveBeenCalledTimes(1);
@@ -135,6 +135,33 @@ it("整理两场会议，保留原文、手写内容与历史关联", async () =
   expect(read("notes/n2/index.md")).toContain("研究原文");
   expect(read("todos/BOARD.md")).toContain("TODO-001");
   expect(read("README.md")).toMatch(/手写说明.*2026-03-02.*TODO-001/s);
+});
+
+it("整理期间重新读取会议和笔记，仅替换自动摘要", async () => {
+  session(1);
+  const minutes = path("meetings/old.md");
+  const note = path("notes/n1/index.md");
+  const initial = { relatedTodos: ["before"] };
+  writeMarkdownFile(minutes, { id: "s1", ...initial }, "old");
+  writeMarkdownFile(note, { noteId: "n1", ...initial }, "old");
+  const plan1 = plan(1);
+  plan1.noteLinks = [];
+  plan1.todoChanges[0].htmlArtifactSlugs = [];
+  await organizeWithAI(config, { skipPull: true, client: { organize: async () => {
+    const edits = { relatedTodos: ["during", "TODO-001"], reviewer: "王" };
+    writeMarkdownFile(minutes, { id: "s1", ...edits },
+      "前言\n<!-- AUTO:SUMMARY_START -->旧摘要<!-- AUTO:SUMMARY_END -->\n## 人工补充\n保留");
+    writeMarkdownFile(note, { noteId: "n1", ...edits }, "手改笔记");
+    return plan1;
+  } } });
+  for (const file of [minutes, note]) {
+    expect(readMarkdownFile(file).frontmatter).toMatchObject({
+      reviewer: "王", relatedTodos: ["before", "TODO-001", "during"],
+    });
+  }
+  expect(readMarkdownFile(minutes).body).toMatch(/^前言\n.*测试.*\n## 人工补充\n保留$/s);
+  expect(readMarkdownFile(minutes).body).not.toContain("旧摘要");
+  expect(readMarkdownFile(note).body).toBe("手改笔记");
 });
 
 it("不完整计划或无效关联不会写入或标记场次", async () => {
@@ -187,8 +214,54 @@ it("无远端可预览和提交普通 Markdown 与 PNG，忽略本地目录", as
   expect(git("ls-files")).not.toContain("secret.db");
 }, 15000);
 
+it("过滤配置凭据、结构化凭据、禁止路径，保留安全差异", async () => {
+  const opts = { ...config, deepseekApiKey: "literal-ai", snowlumaToken: "literal-snow" };
+  const values = [opts.deepseekApiKey, opts.snowlumaToken, "_yuque_session" + "=opaque",
+    "ctoken" + "=opaque", "Authorization: " + "Bearer opaque",
+    JSON.stringify({ cookie: "opaque" }), JSON.stringify({ token: "opaque" })];
+  values.forEach((value, i) => write(i + ".txt", "private-line\n" + value));
+  write(".env", "private-line");
+  git("add", "-f", ".");
+  write("0.txt", "also-private");
+  write("README.md", "clean-line");
+  const audit = await runPrePushSafetyAudit(opts);
+  expect(audit.blockers).toHaveLength(values.length + 1);
+  const { diff } = await getDiffPreview(opts);
+  for (const blocker of audit.blockers) expect(diff).toContain("[已隐藏] " + blocker);
+  expect(diff).toContain("+clean-line");
+  expect(diff).not.toMatch(/literal-|private|opaque/);
+}, 15000);
+
+it.each([true, false])("检查未推送历史中已删除的文件，上游存在 %s", async upstream => {
+  if (upstream) {
+    git("branch", "base");
+    git("branch", "--set-upstream-to=base");
+  }
+  write("earlier.txt", "configured-value");
+  git("add", ".");
+  git("commit", "-qm", "first");
+  git("rm", "-q", "earlier.txt");
+  git("commit", "-qm", "second");
+  const opts = { ...config, snowlumaToken: "configured-value" };
+  expect(await runPrePushSafetyAudit(opts)).toMatchObject({
+    safe: false, blockers: [expect.stringContaining("earlier.txt")],
+  });
+  expect((await runPrePushSafetyAudit({ ...config, deepseekApiKey: "your_deepseek_api_key_here" })).safe).toBe(true);
+});
+
+it("上游已有的敏感删除行不会进入预览", async () => {
+  write("README.md", "ctoken" + "=old-secret");
+  git("commit", "-qam", "base");
+  git("branch", "base");
+  git("branch", "--set-upstream-to=base");
+  write("README.md", "clean");
+  const { diff } = await getDiffPreview(config);
+  expect(diff).toContain("[已隐藏] README.md");
+  expect(diff).not.toContain("old-secret");
+});
+
 it("安全规则和模拟凭据的源代码可正常提交", async () => {
-  for (const file of ["../src/ai/git-guard.ts", "ai.test.ts"]) {
+  for (const file of ["../src/ai/git-guard.ts", "ai.test.ts", "qq.test.ts"]) {
     write("code/" + file.split("/").at(-1), readFileSync(join(import.meta.dirname, file)));
   }
   expect((await runPrePushSafetyAudit(config)).blockers).toEqual([]);

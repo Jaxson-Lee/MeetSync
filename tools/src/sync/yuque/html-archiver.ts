@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { load } from "cheerio";
@@ -11,6 +12,14 @@ import type { AppConfig, HtmlArtifactMeta } from "../../core/types.js";
 
 const staticFile = /\.(?:avif|bmp|gif|ico|jpe?g|png|svgz?|tiff?|webp|pdf|docx?|xlsx?|pptx?|zip|tar|gz|rar|7z|mp[34]|m4[av]|mov|avi|wav|ogg|webm|web[ap]|css|m?js|json|xml|csv|txt|woff2?|ttf|otf)$/i;
 
+export function publicSourceUrl(raw: string) {
+  const url = new URL(raw);
+  for (const key of [...url.searchParams.keys()]) {
+    if (/^(token|access_token|key|secret|auth|signature|cookie)$/i.test(key)) url.searchParams.delete(key);
+  }
+  return url.href;
+}
+
 export function isArchivableHtmlUrl(rawUrl: string, allowlist: readonly string[]) {
   try {
     const url = new URL(rawUrl);
@@ -19,6 +28,9 @@ export function isArchivableHtmlUrl(rawUrl: string, allowlist: readonly string[]
       /(^|\.)yuque\.(com|cn)$/.test(host) || staticFile.test(decodeURIComponent(url.pathname))) return false;
     return allowlist.some(entry => {
       const pattern = entry.trim().toLowerCase();
+      if (isIP(host.replace(/^\[|\]$/g, "")) || /(^|\.)localhost$/.test(host)) {
+        return host === pattern || host === "[" + pattern + "]";
+      }
       return pattern.startsWith("*.") ? host.endsWith(pattern.slice(1)) : host === pattern;
     });
   } catch {
@@ -77,17 +89,20 @@ async function inlineStyles(page: Page) {
   });
 }
 
-async function capture(url: string, dir: string, bundle: typeof singleFile) {
+async function capture(url: string, dir: string, bundle: typeof singleFile, allowlist: string[]) {
   // Never expose the authenticated Yuque profile to third-party reports.
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
     const response = await page.goto(url, { waitUntil: "load" });
     if (!response?.ok()) throw new Error("无法加载 HTML 报告");
+    if (!isArchivableHtmlUrl(response.url(), allowlist)) throw new Error("报告重定向地址不在归档范围内");
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+    const finalUrl = page.url();
+    if (!isArchivableHtmlUrl(finalUrl, allowlist)) throw new Error("报告跳转地址不在归档范围内");
     const preview = await page.screenshot({ type: "png" });
     const rendered = await page.content();
-    const html = await bundle(url, dir).catch(() => inlineStyles(page));
+    const html = await bundle(finalUrl, dir).catch(() => inlineStyles(page));
     return { preview, rendered, html };
   } finally {
     await browser.close();
@@ -110,12 +125,13 @@ export async function archiveHtmlPage(
     if (error.code !== "ENOENT") throw error;
   });
   const ids: string[] = previous ? JSON.parse(previous).sourceNoteIds ?? [] : [];
-  const { html, rendered, preview } = await (options.capture ?? capture)(parsed.href, dir, options.bundle ?? singleFile);
+  const { html, rendered, preview } = await (options.capture ?? capture)(
+    parsed.href, dir, options.bundle ?? singleFile, config.htmlArchiveAllowlist);
   const summary = extractHtmlSummary(rendered);
   const base = config.githubPagesHtmlBaseUrl.replace(/\/+$/, "");
   const path = (file: string) => toPosixPath(relative(config.repoRoot, join(dir, file)));
   const meta: HtmlArtifactMeta = {
-    slug, sourceUrl: url, title: summary.title || parsed.hostname,
+    slug, sourceUrl: publicSourceUrl(url), title: summary.title || parsed.hostname,
     sourceNoteIds: [...new Set([...ids, sourceNoteId])].sort(),
     capturedAt: new Date().toISOString(), sizeBytes: Buffer.byteLength(html),
     indexPath: path("index.html"), previewPath: path("preview.png"),

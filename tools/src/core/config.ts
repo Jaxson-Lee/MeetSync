@@ -26,7 +26,7 @@ export function loadConfig(
   const e = { ...readEnv(path("tools/.env")), ...env };
   const localDir = path(options.localDir ?? ".local");
   const hosts = e.HTML_ARCHIVE_ALLOWLIST ??
-    "*.github.io,*.vercel.app,*.netlify.app,*.pages.dev,localhost,127.0.0.1";
+    "*.github.io,*.vercel.app,*.netlify.app,*.pages.dev";
 
   return {
     consolePort: positive(e.CONSOLE_PORT, 3456, 65535),

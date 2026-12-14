@@ -21,7 +21,8 @@ export interface ServerDeps {
   checkYuqueLogin: typeof checkYuqueLoginStatus;
   openYuqueLogin: typeof openYuqueLoginWindow;
   organizeWithAI: typeof ai.organizeWithAI;
-  gitGuard: Pick<typeof ai, "getGitStatus" | "getDiffPreview" | "runPrePushSafetyAudit" | "commitAndPush">;
+  gitGuard: Pick<typeof ai, "getGitStatus" | "getDiffPreview" | "runPrePushSafetyAudit" | "commitAndPush"> &
+    Partial<Pick<typeof ai, "getGitReview">>;
 }
 
 // Check every component, including junctions and Windows stream/path aliases.
@@ -69,6 +70,7 @@ export function createApiRouter(d: ServerDeps) {
     try { await handler(req, res, next); } finally { busy = false; }
   };
   async function review() {
+    if (git.getGitReview) return git.getGitReview(c);
     const [diffPreview, safetyAudit] = await Promise.all([git.getDiffPreview(c), git.runPrePushSafetyAudit(c)]);
     return { diffPreview, safetyAudit };
   }
@@ -143,13 +145,16 @@ export function createApiRouter(d: ServerDeps) {
     if (!file) return void res.status(404).json({ error: "文件不可用" });
     const content = readFileSync(file, "utf8");
     const $ = load(marked.parse(readMarkdownFile(file).body, { async: false }), null, false);
-    if (path.startsWith("notes/")) {
-      $("img[src],a[href]").each((_, el) => {
-        const attr = el.tagName === "img" ? "src" : "href";
-        const src = $(el).attr(attr)!;
-        if (/^(?:\.\/)?assets\//.test(src)) $(el).attr(attr, "/repo/" + posix.dirname(path).split("/").map(encodeURIComponent).join("/") + "/" + src.replace(/^\.\//, ""));
-      });
-    }
+    $("img[src],a[href]").each((_, el) => {
+      const attr = el.tagName === "img" ? "src" : "href";
+      const src = $(el).attr(attr)!;
+      if (path.startsWith("notes/") && /^(?:\.\/)?assets\//.test(src)) {
+        $(el).attr(attr, "/repo/" + posix.dirname(path).split("/").map(encodeURIComponent).join("/") + "/" + src.replace(/^\.\//, ""));
+      } else if (attr === "src" && /^(?:\.\.?\/)*artifacts\/html\/[a-z0-9_-]+\/preview\.png$/i.test(src)) {
+        const target = posix.join(posix.dirname(path), src);
+        if (target.startsWith("artifacts/html/")) $(el).attr(attr, "/repo/" + target);
+      }
+    });
     res.json({ path, content, html: $.html() });
   });
   return router;

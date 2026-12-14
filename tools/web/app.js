@@ -94,9 +94,14 @@ function markdown(html, path) {
       const raw = node.getAttribute(tag === "img" ? "src" : "href");
       try {
         const url = new URL(raw, location.origin + repo(path));
-        if (url.origin === location.origin && url.pathname.startsWith("/repo/")) {
+        if (tag === "a" && /^https:\/\//i.test(raw) && url.protocol === "https:" && !url.username && !url.password) {
+          out.href = url.href;
+          out.target = "_blank";
+          out.rel = "noopener noreferrer";
+        } else if (url.origin === location.origin && url.pathname.startsWith("/repo/")) {
           const file = decodeURIComponent(url.pathname.slice(6));
-          if (tag === "img" && file.startsWith("notes/")) out.src = url.pathname;
+          if (tag === "img" && (file.startsWith("notes/") ||
+              /^artifacts\/html\/[a-z0-9_-]+\/preview\.png$/i.test(file))) out.src = url.pathname;
           else if (tag === "a" && file.endsWith(".md")) {
             out.href = "#";
             out.onclick = e => { e.preventDefault(); preview({filePath:file,title:node.textContent}); };
