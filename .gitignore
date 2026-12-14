@@ -1,0 +1,21 @@
+# Local runtime state & credentials (NEVER commit to team GitHub)
+.local/
+tools/.env
+.env
+.env.local
+*.db
+*.db-wal
+*.db-shm
+
+# Node / Build artifacts
+node_modules/
+tools/node_modules/
+tools/dist/
+*.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
